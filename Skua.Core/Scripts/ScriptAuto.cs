@@ -60,7 +60,7 @@ public partial class ScriptAuto : ObservableObject, IScriptAuto
     [ObservableProperty]
     private bool _isRunning;
 
-    private readonly object _startLock = new();
+    private readonly object _runLock = new();
     private Task? _autoTask;
     private CancellationTokenSource? _ctsAuto;
 
@@ -76,57 +76,101 @@ public partial class ScriptAuto : ObservableObject, IScriptAuto
 
     public void Stop()
     {
-        _ctsAuto?.Cancel();
-        _autoTask?.Wait();
+        _CancelRun()?.Wait();
     }
 
-    // The loop finishes its current attack before it ends, which can take longer than this wait. It clears IsRunning
-    // itself when it does.
+    // Waits for the whole run to end, however long its last attack takes: its cleanup stops skills and drops, which would
+    // hit a script started before it.
     public async ValueTask StopAsync()
     {
-        _ctsAuto?.Cancel();
-        await Wait.ForTrueAsync(() => _autoTask?.IsCompleted ?? true, 40);
+        if (_CancelRun() is { } run)
+            await run;
+    }
+
+    private Task? _CancelRun()
+    {
+        CancellationTokenSource? cts;
+        Task? run;
+        lock (_runLock)
+        {
+            if (!IsRunning)
+                return null;
+
+            cts = _ctsAuto;
+            run = _autoTask;
+        }
+
+        cts?.Cancel();
+        return run;
     }
 
     private void _DoActionAuto(bool hunt, string? className = null, ClassUseMode classUseMode = ClassUseMode.Base, int[]? manualMapIDs = null)
     {
-        lock (_startLock)
+        if (!Player.LoggedIn)
+            return;
+
+        // The run is in place before the setup below, which can wait on a class equip, so a stop during it isn't lost.
+        TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_runLock)
         {
-            if (_autoTask is { IsCompleted: false })
+            if (IsRunning)
                 return;
 
-            if (!Player.LoggedIn)
-                return;
+            _ctsAuto = new CancellationTokenSource();
+            CancellationToken token = _ctsAuto.Token;
+            IsRunning = true;
+            _autoTask = Task.Run(() => _Run(hunt, manualMapIDs, ready.Task, token));
+        }
 
+        try
+        {
             CheckDropsandBoosts();
             Options.InfiniteRange = true;
             if (className is not null)
                 Skills.StartAdvanced(className, true, classUseMode);
             else
                 Skills.StartAdvanced(Player.CurrentClass?.Name ?? "Generic", true);
+            ready.SetResult();
+        }
+        catch
+        {
+            ready.SetCanceled();
+            throw;
+        }
+    }
 
-            _ctsAuto = new CancellationTokenSource();
-            CancellationToken token = _ctsAuto.Token;
-            IsRunning = true;
-            _autoTask = Task.Run(async () =>
-            {
-                try
-                {
-                    if (hunt)
-                        await _Hunt(token, manualMapIDs);
-                    else
-                        await _Attack(token, manualMapIDs);
-                }
-                catch { /* ignored */ }
-                finally
-                {
-                    Drops.Stop();
-                    Skills.Stop();
-                    Boosts.Stop();
-                    Options.InfiniteRange = false;
-                    IsRunning = false;
-                }
-            });
+    private async Task _Run(bool hunt, int[]? manualMapIDs, Task ready, CancellationToken token)
+    {
+        try
+        {
+            await ready;
+            token.ThrowIfCancellationRequested();
+            if (hunt)
+                await _Hunt(token, manualMapIDs);
+            else
+                await _Attack(token, manualMapIDs);
+        }
+        catch { /* ignored */ }
+        finally
+        {
+            _Cleanup(Drops.Stop);
+            _Cleanup(Skills.Stop);
+            _Cleanup(Boosts.Stop);
+            _Cleanup(() => Options.InfiniteRange = false);
+            IsRunning = false;
+        }
+    }
+
+    // One step failing must not skip the others or leave IsRunning set.
+    private static void _Cleanup(Action step)
+    {
+        try
+        {
+            step();
+        }
+        catch (Exception ex)
+        {
+            Trace.WriteLine($"Error while stopping auto attack/hunt: {ex.Message}");
         }
     }
 
