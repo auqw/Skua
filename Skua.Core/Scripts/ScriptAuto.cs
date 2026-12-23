@@ -60,87 +60,74 @@ public partial class ScriptAuto : ObservableObject, IScriptAuto
     [ObservableProperty]
     private bool _isRunning;
 
+    private readonly object _startLock = new();
     private Task? _autoTask;
     private CancellationTokenSource? _ctsAuto;
 
     public void StartAutoAttack(string? className = null, ClassUseMode classUseMode = ClassUseMode.Base, int[]? manualMapIDs = null)
     {
-        _ctsAuto = new CancellationTokenSource();
         _DoActionAuto(hunt: false, className, classUseMode, manualMapIDs);
     }
 
     public void StartAutoHunt(string? className = null, ClassUseMode classUseMode = ClassUseMode.Base, int[]? manualMapIDs = null)
     {
-        _ctsAuto = new CancellationTokenSource();
         _DoActionAuto(hunt: true, className, classUseMode, manualMapIDs);
     }
 
     public void Stop()
     {
-        if (_ctsAuto is null)
-        {
-            IsRunning = false;
-            return;
-        }
-
         _ctsAuto?.Cancel();
         _autoTask?.Wait();
-        Wait.ForTrue(() => _ctsAuto is null, 20);
-        _autoTask?.Dispose();
-        IsRunning = false;
     }
 
+    // The loop finishes its current attack before it ends, which can take longer than this wait. It clears IsRunning
+    // itself when it does.
     public async ValueTask StopAsync()
     {
-        if (_ctsAuto is null)
-        {
-            IsRunning = false;
-            return;
-        }
-
         _ctsAuto?.Cancel();
-        await Wait.ForTrueAsync(() => _ctsAuto is null && (_autoTask?.IsCompleted ?? true), 40);
-        _autoTask?.Dispose();
-        IsRunning = false;
+        await Wait.ForTrueAsync(() => _autoTask?.IsCompleted ?? true, 40);
     }
 
     private void _DoActionAuto(bool hunt, string? className = null, ClassUseMode classUseMode = ClassUseMode.Base, int[]? manualMapIDs = null)
     {
-        if (_autoTask is { IsCompleted: false })
-            return;
-
-        if (!Player.LoggedIn)
-            return;
-
-        CheckDropsandBoosts();
-        Options.InfiniteRange = true;
-        if (className is not null)
-            Skills.StartAdvanced(className, true, classUseMode);
-        else
-            Skills.StartAdvanced(Player.CurrentClass?.Name ?? "Generic", true);
-
-        _autoTask = Task.Run(async () =>
+        lock (_startLock)
         {
-            try
+            if (_autoTask is { IsCompleted: false })
+                return;
+
+            if (!Player.LoggedIn)
+                return;
+
+            CheckDropsandBoosts();
+            Options.InfiniteRange = true;
+            if (className is not null)
+                Skills.StartAdvanced(className, true, classUseMode);
+            else
+                Skills.StartAdvanced(Player.CurrentClass?.Name ?? "Generic", true);
+
+            _ctsAuto = new CancellationTokenSource();
+            CancellationToken token = _ctsAuto.Token;
+            IsRunning = true;
+            _autoTask = Task.Run(async () =>
             {
-                if (hunt)
-                    await _Hunt(_ctsAuto!.Token, manualMapIDs);
-                else
-                    await _Attack(_ctsAuto!.Token, manualMapIDs);
-            }
-            catch { /* ignored */ }
-            finally
-            {
-                Drops.Stop();
-                Skills.Stop();
-                Boosts.Stop();
-                Options.InfiniteRange = false;
-                _ctsAuto?.Dispose();
-                _ctsAuto = null;
-                IsRunning = false;
-            }
-        });
-        IsRunning = true;
+                try
+                {
+                    if (hunt)
+                        await _Hunt(token, manualMapIDs);
+                    else
+                        await _Attack(token, manualMapIDs);
+                }
+                catch { /* ignored */ }
+                finally
+                {
+                    Drops.Stop();
+                    Skills.Stop();
+                    Boosts.Stop();
+                    Options.InfiniteRange = false;
+                    IsRunning = false;
+                }
+            });
+        }
     }
 
     private string _target = "";
